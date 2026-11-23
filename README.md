@@ -16,7 +16,7 @@ You need the jadx-emu 0.2.0 engine installed and published to `~/.m2`. See its R
 
 ```
 ./gradlew jar
-cp build/libs/string-deobfuscator-0.0.4.jar ~/.config/jadx/plugins-data/jadx-emu/extensions/
+cp build/libs/string-deobfuscator-0.0.5.jar ~/.config/jadx/plugins-data/jadx-emu/extensions/
 ```
 
 ## Use
