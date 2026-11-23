@@ -22,15 +22,27 @@ import jadx.plugins.emu.exec.model.SwitchPayload
 import jadx.plugins.emu.exec.model.TypeRef
 import jadx.plugins.emu.exec.runtime.UnknownVal
 import jadx.api.plugins.input.insns.Opcode
+import org.slf4j.Logger
 
 data class StringSite(val offset: Int, val value: String, val deadOffsets: Set<Int>)
 
 data class InsnAnnotation(val descriptor: String, val offset: Int, val text: String)
 
+/**
+ * Dalvik `CONST`/`CONST_WIDE` hold raw float/double bit patterns, so a value read for an array store has to be
+ * reinterpreted the way the engine's `cf`/`cd` do (jadx-emu Interpreter.kt) instead of being coerced to zero.
+ */
+internal fun cf(v: Any?): Float = when (v) { is Float -> v; is Double -> v.toFloat(); is Int -> Float.fromBits(v); is Long -> v.toFloat(); else -> ci(v).toFloat() }
+
+internal fun cd(v: Any?): Double = when (v) { is Double -> v; is Float -> v.toDouble(); is Long -> Double.fromBits(v); else -> ci(v).toDouble() }
+
+private fun ci(v: Any?): Int = when (v) { is Int -> v; is Byte -> v.toInt(); is Short -> v.toInt(); is Char -> v.code; is Boolean -> if (v) 1 else 0; is Long -> v.toInt(); else -> 0 }
+
 class StringDecryptor(
     private val source: MethodSource,
     private val limits: ExecLimits = ExecLimits(maxMillis = 2000),
     ctx: jadx.plugins.emu.exec.EngineContext? = null,
+    private val log: Logger? = null,
 ) {
     private val ctx = ctx ?: jadx.plugins.emu.exec.EngineContext(source, limits)
     private var predsMethod: DexMethod? = null
@@ -111,13 +123,19 @@ class StringDecryptor(
 
     private fun recoverMap(method: DexMethod): Map<Pair<String, Int>, String> {
         val out = LinkedHashMap<Pair<String, Int>, String>()
-        runCatching { reconstructCallSites(method, out) }
-        runCatching { reconstructSideEffectCallSites(method, out) }
-        runCatching { reconstructPoolReads(method, out) }
-        runCatching { reconstructStringCtors(method, out) }
+        // Every strategy failure was previously swallowed with no trace, which also made the rewrite pass's
+        // "recovery failed" warning unreachable. Log each one at debug so a silent partial recovery is visible.
+        fun debug(tag: String) = { t: Throwable ->
+            log?.debug("{}->{}: {} failed: {}", method.declClass, method.ref.shortId, tag, t.toString())
+            Unit
+        }
+        runCatching { reconstructCallSites(method, out) }.onFailure(debug("call sites"))
+        runCatching { reconstructSideEffectCallSites(method, out) }.onFailure(debug("side-effect call sites"))
+        runCatching { reconstructPoolReads(method, out) }.onFailure(debug("pool reads"))
+        runCatching { reconstructStringCtors(method, out) }.onFailure(debug("string ctors"))
         val captured = HashMap<Pair<String, Int>, Any>()
-        runCatching { callerRun(method, captured) }
-        runCatching { forkCapture(method, captured) }
+        runCatching { callerRun(method, captured) }.onFailure(debug("caller run"))
+        runCatching { forkCapture(method, captured) }.onFailure(debug("fork capture"))
         for ((key, v) in captured) if (v is String && key !in out) out[key] = v
         return out
     }
@@ -552,7 +570,7 @@ class StringDecryptor(
         when (arr) {
             is ByteArray -> arr[idx] = ci(v).toByte(); is IntArray -> arr[idx] = ci(v); is CharArray -> arr[idx] = ci(v).toChar()
             is ShortArray -> arr[idx] = ci(v).toShort(); is BooleanArray -> arr[idx] = ci(v) != 0; is LongArray -> arr[idx] = (v as? Long) ?: ci(v).toLong()
-            is FloatArray -> arr[idx] = (v as? Float) ?: 0f; is DoubleArray -> arr[idx] = (v as? Double) ?: 0.0
+            is FloatArray -> arr[idx] = cf(v); is DoubleArray -> arr[idx] = cd(v)
             is Array<*> -> (arr as Array<Any?>)[idx] = v
         }
     }
@@ -575,6 +593,10 @@ class StringDecryptor(
         val vm = ctx.newVm(limits)
         val interp = Interpreter(vm)
         runCatching { vm.ensureClinit(method.declClass) }
+        // The engine's deadline is internal to jadx-emu and stays 0 until a run starts on this VM, so
+        // `vm.deadlineExceeded()` would read true immediately and stop the worklist at its first step.
+        // Track the wall clock locally instead, mirroring the engine's `maxMillis <= 0 means no limit`.
+        val deadline = WallClock(limits.maxMillis)
         val heap = object : AbsHeap {
             override fun newInstance(site: String, type: String): Any? = if (source.classInfo(type) != null) DvmObject(type) else UnknownVal(type)
             override fun iget(obj: Any?, key: String, type: String): Any? = (obj as? DvmObject)?.fields?.get(key) ?: UnknownVal(type)
@@ -608,7 +630,7 @@ class StringDecryptor(
         var steps = 0
         val cap = (insns.size + 4) * 64 + 2048
         while (wl.isNotEmpty()) {
-            if (steps++ > cap || vm.deadlineExceeded()) break
+            if (steps++ > cap || deadline.exceeded()) break
             val st = wl.removeFirst()
             if (!visited.add(forkKey(st))) continue
             val frame = Frame(st.regs.size)

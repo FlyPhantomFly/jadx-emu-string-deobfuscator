@@ -14,7 +14,7 @@ class StringsExtension : EmuExtension {
         name = "String decryption",
         description = "Replaces string decryptor calls with the decrypted string",
         mode = ExtensionMode.AUTO,
-        requiredEmuVersion = "0.1.0",
+        requiredEmuVersion = "0.2.0",
     )
 
     override fun init(ctx: EmuExtensionContext) {

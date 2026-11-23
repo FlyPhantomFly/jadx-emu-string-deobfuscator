@@ -23,7 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 class StringRewritePass(private val ctx: EmuExtensionContext, private val options: StringsOptions) : JadxDecompilePass {
 
-    private val decryptor by lazy { StringDecryptor(ctx.emu.source, ctx.emu.limits, ctx.emu.engine) }
+    private val decryptor by lazy { StringDecryptor(ctx.emu.source, ctx.emu.limits, ctx.emu.engine, ctx.log) }
     private val sitesByClass = ConcurrentHashMap<String, Map<String, List<StringSite>>>()
 
     override fun getInfo(): JadxPassInfo =

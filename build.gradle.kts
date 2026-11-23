@@ -4,7 +4,7 @@ plugins {
     kotlin("jvm") version "2.3.10"
 }
 
-version = "0.0.4"
+version = "0.0.5"
 
 repositories {
     mavenLocal()
@@ -18,6 +18,17 @@ dependencies {
     compileOnly("io.github.skylot:jadx-core:1.5.6")
     compileOnly(kotlin("stdlib"))
     compileOnly("org.slf4j:slf4j-api:2.0.17")
+
+    testImplementation(kotlin("stdlib"))
+    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation("io.github.flyphantomfly:jadx-emu:0.2.0")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testRuntimeOnly("org.slf4j:slf4j-simple:2.0.17")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 java {
