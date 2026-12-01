@@ -2,17 +2,13 @@
 
 An extension for [jadx-emu](https://github.com/FlyPhantomFly/jadx-emu) that decrypts strings by emulating the app's decryptor and writes the result back into the decompiled code.
 
-Before:
-
-![before](sample/lsparanoid-before.png)
-
 After:
 
 ![after](sample/lsparanoid-after.png)
 
 ## Build and install
 
-You need the jadx-emu 0.2.0 engine installed and published to `~/.m2`. See its README.
+You need the jadx-emu 0.4.4 engine installed and published to `~/.m2`. See its README.
 
 ```
 ./gradlew jar
