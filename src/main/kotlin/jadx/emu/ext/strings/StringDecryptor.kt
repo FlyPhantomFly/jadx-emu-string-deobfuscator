@@ -36,6 +36,21 @@ internal fun cf(v: Any?): Float = when (v) { is Float -> v; is Double -> v.toFlo
 
 internal fun cd(v: Any?): Double = when (v) { is Double -> v; is Float -> v.toDouble(); is Long -> Double.fromBits(v); else -> ci(v).toDouble() }
 
+/** A Java string literal: quotes, backslashes and every control character escaped, so it stays on one line. */
+internal fun javaLiteral(s: String): String = buildString {
+    append('"')
+    for (c in s) when {
+        c == '"' -> append("\\\"")
+        c == '\\' -> append("\\\\")
+        c == '\n' -> append("\\n")
+        c == '\r' -> append("\\r")
+        c == '\t' -> append("\\t")
+        c.isISOControl() || c == '\u2028' || c == '\u2029' -> append("\\u%04x".format(c.code))
+        else -> append(c)
+    }
+    append('"')
+}
+
 private fun ci(v: Any?): Int = when (v) { is Int -> v; is Byte -> v.toInt(); is Short -> v.toInt(); is Char -> v.code; is Boolean -> if (v) 1 else 0; is Long -> v.toInt(); else -> 0 }
 
 class StringDecryptor(
@@ -136,7 +151,18 @@ class StringDecryptor(
         val captured = HashMap<Pair<String, Int>, Any>()
         runCatching { callerRun(method, captured) }.onFailure(debug("caller run"))
         runCatching { forkCapture(method, captured) }.onFailure(debug("fork capture"))
-        for ((key, v) in captured) if (v is String && key !in out) out[key] = v
+        // The emulated runs execute the method's code; the static strategies approximate it. Where they disagree, or
+        // where the emulated paths give the site different values, the static value is not the site's value.
+        for ((key, v) in captured) {
+            val static = out[key]
+            if (v is String) {
+                if (static != null && static != v) log?.debug("{}->{} @0x{}: emulated {} over static {}", method.declClass, method.ref.shortId, Integer.toHexString(key.second), render(v), render(static))
+                out[key] = v
+            } else if (v === CONFLICT && static != null) {
+                log?.debug("{}->{} @0x{}: paths disagree, dropping static {}", method.declClass, method.ref.shortId, Integer.toHexString(key.second), render(static))
+                out.remove(key)
+            }
+        }
         return out
     }
 
@@ -159,7 +185,11 @@ class StringDecryptor(
     }
 
     fun recoverAll(methods: List<DexMethod>): List<InsnAnnotation> =
-        methods.flatMap { runCatching { recover(it) }.getOrDefault(emptyList()) }
+        methods.flatMap { m ->
+            runCatching { recover(m) }
+                .onFailure { log?.warn("{}->{}: recovery failed: {}", m.declClass, m.ref.shortId, it.toString()) }
+                .getOrDefault(emptyList())
+        }
 
     private val decoderCache = HashMap<String, Boolean>()
 
@@ -296,7 +326,7 @@ class StringDecryptor(
         return ctrl * 2 < s.length
     }
 
-    private fun render(s: String) = "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    private fun render(s: String) = javaLiteral(s)
 
     private fun reconstructCallSites(method: DexMethod, out: MutableMap<Pair<String, Int>, String>) {
         val desc = "${method.declClass}->${method.ref.shortId}"
@@ -388,7 +418,12 @@ class StringDecryptor(
             Opcode.CONST_STRING -> (insn.ref as? StringRef)?.value
             Opcode.MOVE, Opcode.MOVE_OBJECT, Opcode.MOVE_WIDE -> valueOf(method, j, insn.regs[1], depth + 1)
             Opcode.NEW_ARRAY -> reconstructArray(method, j, reg, before, depth)
-            Opcode.SGET -> staticFieldValue(insn.ref as? FieldRef ?: return null)
+            Opcode.SGET -> {
+                // the initializer's value holds only if this method never writes the field
+                val fr = insn.ref as? FieldRef ?: return null
+                if (method.insns.any { it.opcode == Opcode.SPUT && (it.ref as? FieldRef)?.let { w -> w.declClass == fr.declClass && w.name == fr.name } == true }) return null
+                staticFieldValue(fr)
+            }
             Opcode.AGET, Opcode.AGET_OBJECT, Opcode.AGET_BYTE, Opcode.AGET_BYTE_BOOLEAN,
             Opcode.AGET_BOOLEAN, Opcode.AGET_CHAR, Opcode.AGET_SHORT -> {
                 val arr = valueOf(method, j, insn.regs[1], depth + 1) ?: return null
@@ -467,6 +502,12 @@ class StringDecryptor(
         val size = valueOf(method, newIdx, method.insns[newIdx].regs[1], depth + 1) as? Int ?: return null
         if (size < 0 || size > 1_000_000) return null
         val arr = newArray(desc, size) ?: return null
+        // The fills are replayed in code order, which is the order they run only in straight-line code: no branch
+        // leaves the range and nothing outside it jumps in. Otherwise the array has no single value here.
+        val preds = predsOf(method)
+        for (j in newIdx + 1..before) {
+            if (preds[j] != listOf(j - 1) || successorIndices(method, j - 1) != listOf(j)) return null
+        }
         val aliases = HashSet<Int>().apply { add(reg) }
         for (j in newIdx + 1 until before) {
             val insn = method.insns[j]
@@ -575,12 +616,12 @@ class StringDecryptor(
         }
     }
 
-    private fun ci(v: Any?): Int = when (v) { is Int -> v; is Byte -> v.toInt(); is Short -> v.toInt(); is Char -> v.code; is Boolean -> if (v) 1 else 0; is Long -> v.toInt(); else -> 0 }
 
     private fun callerRun(method: DexMethod, out: MutableMap<Pair<String, Int>, Any>) {
         if (method.insns.none { isCaptureCandidate(it) }) return
         val hook = Capture(method, out)
         val vm = ctx.newVm(limits, hook = hook)
+        hook.interp = Interpreter(vm)
         val recv = if (method.isStatic) null else UnknownVal(method.declClass)
         val args = method.ref.argTypes.map { UnknownVal(it) }
         runCatching { vm.invoke(method, args, recv) }
@@ -624,9 +665,9 @@ class StringDecryptor(
             }
             res to ref.returnType
         }
-        val visited = HashSet<Long>()
+        val visited = HashSet<List<Any?>>()
         val wl = ArrayDeque<ForkSt>()
-        wl.add(ForkSt(0, entryFrameRegs(method), null, null))
+        wl.add(ForkSt(0, entryFrameRegs(method), java.util.BitSet(), null, null))
         var steps = 0
         val cap = (insns.size + 4) * 64 + 2048
         while (wl.isNotEmpty()) {
@@ -635,12 +676,18 @@ class StringDecryptor(
             if (!visited.add(forkKey(st))) continue
             val frame = Frame(st.regs.size)
             System.arraycopy(st.regs, 0, frame.regs, 0, st.regs.size)
+            frame.ref.or(st.ref)   // the reference marks: without them a boxed Integer 0 reads as the null encoding
             frame.result = st.result; frame.resultType = st.resultType
             val res = runCatching { interp.absStep(method, insns[st.pc], frame, st.pc, resolver, heap) }.getOrNull() ?: continue
             if (res.returns) continue
-            for (succOff in res.successors) {
+            for ((n, succOff) in res.successors.withIndex()) {
                 val si = method.offsetToIndex[succOff] ?: continue
-                wl.add(ForkSt(si, frame.regs.copyOf(), frame.result, frame.resultType))
+                // Paths after a branch must not share mutable objects: an aput on one path would show on the other.
+                // The first successor keeps the objects, each other one gets its own copy, aliasing kept.
+                val copies = if (n == 0) null else java.util.IdentityHashMap<Any, Any>()
+                val regs = if (copies == null) frame.regs.copyOf() else Array(frame.regs.size) { forkCopy(frame.regs[it], copies) }
+                val result = if (copies == null) frame.result else forkCopy(frame.result, copies)
+                wl.add(ForkSt(si, regs, frame.ref.clone() as java.util.BitSet, result, frame.resultType))
             }
         }
     }
@@ -651,21 +698,59 @@ class StringDecryptor(
         return (ref.returnType == "Ljava/lang/String;" || ref.returnType == "Ljava/lang/Object;") && source.method(ref.declClass, ref.shortId) != null
     }
 
-    private class ForkSt(val pc: Int, val regs: Array<Any?>, val result: Any?, val resultType: String?)
+    private class ForkSt(val pc: Int, val regs: Array<Any?>, val ref: java.util.BitSet, val result: Any?, val resultType: String?)
 
-    private fun forkKey(st: ForkSt): Long {
-        var h = st.pc.toLong() shl 40
-        for (v in st.regs) h = 31 * h + forkSlot(v)
-        return 31 * h + forkSlot(st.result)
+    private fun forkCopy(v: Any?, copies: java.util.IdentityHashMap<Any, Any>): Any? {
+        if (v == null) return null
+        copies[v]?.let { return it }
+        return when {
+            v is Array<*> -> {
+                val c = v.copyOf(); copies[v] = c
+                @Suppress("UNCHECKED_CAST") val out = c as Array<Any?>
+                for (i in out.indices) out[i] = forkCopy(out[i], copies)
+                c
+            }
+            v.javaClass.isArray -> {
+                val n = java.lang.reflect.Array.getLength(v)
+                val c = java.lang.reflect.Array.newInstance(v.javaClass.componentType, n)
+                System.arraycopy(v, 0, c, 0, n); copies[v] = c; c
+            }
+            v is DvmObject -> {
+                val c = DvmObject(v.type); copies[v] = c
+                for ((k, f) in v.fields) c.fields[k] = forkCopy(f, copies)
+                c
+            }
+            v is StringBuilder -> StringBuilder(v).also { copies[v] = it }
+            else -> v
+        }
     }
 
-    private fun forkSlot(v: Any?): Long = when (v) {
-        null -> 0; is UnknownVal -> 1; is String -> v.hashCode().toLong()
-        is Int -> v.toLong() * 7 + 3; is Long -> v * 11 + 5; is Boolean -> if (v) 13 else 17; is Char -> v.code.toLong() * 19
-        else -> 2
+    /** The visited key of a fork state: its pc, its marks and the contents of its values, so two states merge only when they are the same. */
+    private fun forkKey(st: ForkSt): List<Any?> =
+        listOf(st.pc, st.ref.clone(), st.regs.map { forkSlot(it, 0) }, forkSlot(st.result, 0))
+
+    private class Identity(val v: Any) {
+        override fun equals(other: Any?) = other is Identity && other.v === v
+        override fun hashCode() = System.identityHashCode(v)
+    }
+
+    private fun forkSlot(v: Any?, depth: Int): Any? = when {
+        v == null || v is String || v is Number || v is Boolean || v is Char -> v
+        v is UnknownVal -> listOf("unknown", v.type)
+        depth > 3 -> Identity(v)
+        v is Array<*> -> if (v.size > 256) listOf("array", v.size, Identity(v)) else v.map { forkSlot(it, depth + 1) }
+        v.javaClass.isArray -> {
+            val n = java.lang.reflect.Array.getLength(v)
+            if (n > 4096) listOf("array", n, Identity(v)) else listOf(v.javaClass.componentType.name) + (0 until n).map { java.lang.reflect.Array.get(v, it) }
+        }
+        v is DvmObject -> listOf(v.type, v.fields.entries.sortedBy { it.key }.map { it.key to forkSlot(it.value, depth + 1) })
+        v is StringBuilder -> listOf("sb", v.toString())
+        else -> Identity(v)
     }
 
     private inner class Capture(private val target: DexMethod, private val out: MutableMap<Pair<String, Int>, Any>) : ExecHook {
+        lateinit var interp: Interpreter
+
         override fun onStep(method: DexMethod, insn: DalvikInsn, frame: Frame, pc: Int) {
             if (insn.opcode != Opcode.MOVE_RESULT || method !== target) return
             val desc = "${method.declClass}->${method.ref.shortId}"
@@ -675,7 +760,10 @@ class StringDecryptor(
             if (prev.opcode !in INVOKE_OPCODES) return
             val ref = prev.ref as? MethodRef ?: return
             val callee = source.method(ref.declClass, ref.shortId) ?: return
-            if (foldable(callee, prev.regs.map { frame.regs.getOrNull(it) })) capture(out, method, desc to prev.offset, r)
+            // the arguments as the call saw them: wide pairs joined, the null encoding applied, no receiver (as in forkCapture)
+            val hasReceiver = prev.opcode != Opcode.INVOKE_STATIC && prev.opcode != Opcode.INVOKE_STATIC_RANGE
+            val args = runCatching { interp.gatherArgs(prev, frame, ref, hasReceiver).second }.getOrNull() ?: return
+            if (foldable(callee, args)) capture(out, method, desc to prev.offset, r)
         }
     }
 

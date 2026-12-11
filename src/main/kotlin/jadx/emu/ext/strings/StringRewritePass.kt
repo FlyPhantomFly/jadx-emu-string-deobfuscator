@@ -67,22 +67,25 @@ class StringRewritePass(private val ctx: EmuExtensionContext, private val option
 
     private fun sitesFor(mth: MethodNode): List<StringSite>? {
         val cls = mth.parentClass
-        val perClass = sitesByClass.computeIfAbsent(cls.classInfo.rawName) { raw ->
-            val desc = ctx.emu.descriptorOf(raw)
-            val methods = ctx.emu.source.methodsOf(desc)
-            if (methods.isEmpty()) return@computeIfAbsent emptyMap()
-            val out = HashMap<String, List<StringSite>>()
-            synchronized(decryptor) {
-                for (m in methods) {
-                    val s = runCatching { decryptor.recoverSites(m) }
-                        .onFailure { ctx.log.warn("{}->{}: recovery failed", desc, m.ref.shortId, it) }
-                        .getOrDefault(emptyList())
-                    if (s.isNotEmpty()) out[m.ref.shortId] = s
-                }
-            }
-            out
-        }
+        val raw = cls.classInfo.rawName
+        // The decryptor is not thread-safe, so classes are recovered one at a time; the work runs outside the map's
+        // own lock (computeIfAbsent would hold it for the whole recovery), and a class is recovered once.
+        val perClass = sitesByClass[raw] ?: synchronized(decryptor) { sitesByClass[raw] ?: recoverClass(raw).also { sitesByClass[raw] = it } }
         return perClass[mth.methodInfo.shortId]
+    }
+
+    private fun recoverClass(raw: String): Map<String, List<StringSite>> {
+        val desc = ctx.emu.descriptorOf(raw)
+        val methods = ctx.emu.source.methodsOf(desc)
+        if (methods.isEmpty()) return emptyMap()
+        val out = HashMap<String, List<StringSite>>()
+        for (m in methods) {
+            val s = runCatching { decryptor.recoverSites(m) }
+                .onFailure { ctx.log.warn("{}->{}: recovery failed", desc, m.ref.shortId, it) }
+                .getOrDefault(emptyList())
+            if (s.isNotEmpty()) out[m.ref.shortId] = s
+        }
+        return out
     }
 
     private fun fold(mth: MethodNode, block: BlockNode, insn: InsnNode, value: String): Boolean = when {
@@ -144,14 +147,15 @@ class StringRewritePass(private val ctx: EmuExtensionContext, private val option
         val sv = reg.sVar ?: return
         val def = sv.assignInsn ?: return
         if (def.type !in REMOVABLE) return
+        // a use is write-only when the value is the array being filled; as the stored value of an aput it is live
         val uses = sv.useList.map { it.parentInsn }
-        if (uses.any { it == null || (it.type !in WRITE_ONLY && !it.contains(AFlag.DONT_GENERATE)) }) return
+        if (sv.useList.any { u -> val p = u.parentInsn; p == null || (!(p.type in WRITE_ONLY && p.getArg(0) === u) && !p.contains(AFlag.DONT_GENERATE)) }) return
         def.add(AFlag.DONT_GENERATE)
         uses.forEach { it!!.add(AFlag.DONT_GENERATE) }
         def.arguments.forEach { removeIfDead(it) }
     }
 
-    private fun quote(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+    private fun quote(s: String): String = javaLiteral(s)
 
     private companion object {
         val REMOVABLE = setOf(

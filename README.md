@@ -2,17 +2,21 @@
 
 An extension for [jadx-emu](https://github.com/FlyPhantomFly/jadx-emu) that decrypts strings by emulating the app's decryptor and writes the result back into the decompiled code.
 
+Before:
+
+![before](sample/lsparanoid-before.png)
+
 After:
 
 ![after](sample/lsparanoid-after.png)
 
 ## Build and install
 
-You need the jadx-emu 0.4.4 engine installed and published to `~/.m2`. See its README.
+It builds against jadx-emu 0.4.18 (set `EMU_VERSION` to build against another release) and runs on engine 0.4.4 or later. Engine 0.4.18 is needed for a decryptor that tests a boxed zero argument against null.
 
 ```
 ./gradlew jar
-cp build/libs/string-deobfuscator-0.0.5.jar ~/.config/jadx/plugins-data/jadx-emu/extensions/
+cp build/libs/string-deobfuscator-0.0.6.jar ~/.config/jadx/plugins-data/jadx-emu/extensions/
 ```
 
 ## Use
